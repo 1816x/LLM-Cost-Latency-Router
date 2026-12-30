@@ -180,6 +180,7 @@ async fn scoped_cache() {
         "miss"
     );
     for (name, value, want) in [
+        ("temperature", json!(-0.0), "hit"),
         ("temperature", json!(0.5), "bypass"),
         ("bypass_cache", json!(true), "bypass"),
         ("stream", json!(true), "miss"),

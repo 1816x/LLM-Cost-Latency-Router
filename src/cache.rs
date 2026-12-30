@@ -22,8 +22,9 @@ impl Cache {
     }
     pub fn key(&self, tenant: &str, r: &Request, model: &str) -> Option<Key> {
         (self.capacity > 0 && !r.bypass_cache && r.temperature == 0.).then(|| {
+            // Eligibility fixes temperature at zero. Canonicalize the sign bit.
             let bytes =
-                serde_json::to_vec(&(tenant, model, &r.messages, r.temperature, r.stream)).unwrap();
+                serde_json::to_vec(&(tenant, model, &r.messages, 0.0_f64, r.stream)).unwrap();
             Sha256::digest(bytes).into()
         })
     }
