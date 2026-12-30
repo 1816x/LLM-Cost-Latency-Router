@@ -5,6 +5,8 @@ use serde::Deserialize;
 pub struct Config {
     pub cheap: Model,
     pub premium: Model,
+    pub cache_entries: usize,
+    pub cache_ttl_ms: u64,
     pub classifier: bool,
     pub uncertainty: f64,
     pub threshold: f64,
@@ -61,6 +63,8 @@ impl Config {
             || self.cheap.usd_per_million >= self.premium.usd_per_million
             || !(0.0..=1.0).contains(&self.threshold)
             || !(0.0..=0.5).contains(&self.uncertainty)
+            || self.cache_entries > 100000
+            || !(1..=86400000).contains(&self.cache_ttl_ms)
             || self.retries > 3
             || !(1..=512).contains(&self.concurrency)
             || !(1..=120000).contains(&self.deadline_ms)

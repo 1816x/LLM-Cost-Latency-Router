@@ -164,3 +164,54 @@ async fn deployed_classifier() {
         );
     }
 }
+#[tokio::test]
+async fn scoped_cache() {
+    let u = server(config()).await;
+    let b = body(false);
+    assert_eq!(
+        post(&u, "one", b.clone()).await.headers()["x-cache"],
+        "miss"
+    );
+    let r = post(&u, "one", b.clone()).await;
+    assert_eq!(r.headers()["x-cache"], "hit");
+    assert_eq!(r.headers()["x-attempts"], "0");
+    assert_eq!(
+        post(&u, "two", b.clone()).await.headers()["x-cache"],
+        "miss"
+    );
+    for (name, value, want) in [
+        ("temperature", json!(0.5), "bypass"),
+        ("bypass_cache", json!(true), "bypass"),
+        ("stream", json!(true), "miss"),
+        ("model", json!("premium"), "miss"),
+    ] {
+        let mut req = b.clone();
+        req[name] = value;
+        assert_eq!(post(&u, "one", req).await.headers()["x-cache"], want);
+    }
+    for (field, v) in [("content", "hello "), ("role", "system")] {
+        let mut req = b.clone();
+        req["messages"][0][field] = json!(v);
+        assert_eq!(post(&u, "one", req).await.headers()["x-cache"], "miss");
+    }
+}
+#[tokio::test]
+async fn expiry_and_eviction() {
+    let mut cfg = config();
+    cfg.cache_ttl_ms = 100;
+    cfg.cache_entries = 1;
+    let u = server(cfg).await;
+    for (key, state) in [
+        ("one", "miss"),
+        ("one", "hit"),
+        ("two", "miss"),
+        ("one", "miss"),
+    ] {
+        assert_eq!(post(&u, key, body(false)).await.headers()["x-cache"], state);
+    }
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    assert_eq!(
+        post(&u, "one", body(false)).await.headers()["x-cache"],
+        "miss"
+    );
+}

@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod policy;
 use axum::{
@@ -19,6 +20,7 @@ use tokio::{
 use uuid::Uuid;
 
 struct App {
+    cache: Arc<cache::Cache>,
     classifier: Option<policy::Classifier>,
     cfg: Config,
     keys: HashMap<String, String>,
@@ -68,6 +70,7 @@ pub fn app(cfg: Config, keys: HashMap<String, String>) -> Router {
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(65536))
         .with_state(Arc::new(App {
+            cache: Arc::new(cache::Cache::new(cfg.cache_entries, cfg.cache_ttl_ms)),
             classifier,
             cfg,
             keys,
@@ -95,6 +98,8 @@ struct Request {
     stream: bool,
     #[serde(default)]
     temperature: f64,
+    #[serde(default)]
+    bypass_cache: bool,
 }
 
 struct Decision {
@@ -142,6 +147,19 @@ fn route(a: &App, r: &Request) -> Result<Decision, Error> {
 }
 
 const TOKENS: [&str; 4] = ["Mock ", "response ", "from ", "gateway."];
+async fn next(
+    cached: Option<[&'static str; TOKENS.len()]>,
+    m: &Model,
+    i: usize,
+    attempt: u8,
+    end: Instant,
+) -> Result<&'static str, ()> {
+    if let Some(parts) = cached {
+        Ok(parts[i])
+    } else {
+        token(m, i, attempt, end).await
+    }
+}
 async fn token(m: &Model, i: usize, attempt: u8, end: Instant) -> Result<&'static str, ()> {
     timeout_at(
         end.min(Instant::now() + Duration::from_millis(m.timeout_ms)),
@@ -167,7 +185,7 @@ fn event(value: Value) -> Result<String, Infallible> {
     Ok(format!("data: {value}\n\n"))
 }
 async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Response, Error> {
-    let _tenant = a.tenant(req.headers())?;
+    let tenant = a.tenant(req.headers())?;
     let permit = a
         .slots
         .clone()
@@ -196,7 +214,18 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
     let end = Instant::now() + Duration::from_millis(c.deadline_ms);
     let mut attempts = 0;
     let mut last = d.tier;
+    let cache = a.cache.clone();
+    let key = cache.key(tenant, &r, &c.model(d.tier).id);
+    let cached = key.and_then(|k| cache.get(k));
+    let cache_state = match (key, cached) {
+        (_, Some(_)) => "hit",
+        (None, _) => "bypass",
+        _ => "miss",
+    };
     let result = 'choose: {
+        if let Some(parts) = cached {
+            break 'choose Some((d.tier, c.model(d.tier).clone(), 0, parts[0]));
+        }
         for tier in [d.tier, d.tier.other()] {
             if tier != d.tier && d.forced {
                 break;
@@ -217,6 +246,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
     };
     let decorate = |mut response: Response, tier: Tier| {
         for (name, value) in [
+            ("x-cache", cache_state.into()),
             ("x-route-initial", c.model(d.tier).id.clone()),
             ("x-route-model", c.model(tier).id.clone()),
             ("x-route-reason", d.reason.into()),
@@ -243,6 +273,11 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
             last,
         ));
     };
+    let write_key = if tier == d.tier && cached.is_none() {
+        key
+    } else {
+        None
+    };
     let id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let response = if r.stream {
@@ -251,11 +286,11 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
         let chunk=|delta:Value,finish:Option<&str>|json!({"id":id,"created":created,"object":"chat.completion.chunk","model":m.id,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
         yield event(chunk(json!({"role":"assistant","content":first}),None));
         for i in 1..TOKENS.len(){
-        match token(&m,i,attempt,end).await{
+        match next(cached,&m,i,attempt,end).await{
         Ok(s)=>yield event(chunk(json!({"content":s}),None)),
         Err(())=>{yield event(json!({"error":{"message":"Upstream interrupted","type":"stream_error"}}));return}
         }}
-        yield event(chunk(json!({}),Some("stop")));
+        cache.insert(write_key,TOKENS);yield event(chunk(json!({}),Some("stop")));
         yield Ok("data: [DONE]\n\n".to_owned());
         };
         Response::builder()
@@ -266,7 +301,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
     } else {
         let mut content = first.to_owned();
         for i in 1..TOKENS.len() {
-            match token(&m, i, attempt, end).await {
+            match next(cached, &m, i, attempt, end).await {
                 Ok(part) => content.push_str(part),
                 Err(()) => {
                     return Ok(decorate(
@@ -276,6 +311,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
                 }
             }
         }
+        cache.insert(write_key, TOKENS);
         let input: usize = r
             .messages
             .iter()
