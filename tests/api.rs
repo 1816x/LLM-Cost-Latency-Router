@@ -130,3 +130,12 @@ fn rejects_invalid_config() {
     c.retries = 12;
     assert!(c.validate().is_err());
 }
+#[tokio::test]
+async fn length_rule() {
+    let u = server(config()).await;
+    let mut b = body(false);
+    b["messages"][0]["content"] = json!("x".repeat(120));
+    let r = post(&u, "one", b).await;
+    assert_eq!(r.headers()["x-route-model"], "mock-pro");
+    assert_eq!(r.headers()["x-route-score"], "0.5");
+}

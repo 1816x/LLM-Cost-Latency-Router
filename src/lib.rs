@@ -92,10 +92,15 @@ struct Decision {
 fn route(c: &Config, r: &Request) -> Result<Decision, Error> {
     let tier = match r.model.as_str() {
         "auto" => {
+            let score = (r.messages.last().unwrap().content.len() as f64 / 240.).min(1.);
             return Ok(Decision {
-                tier: c.safe,
-                score: 0.,
-                reason: "default",
+                tier: if score >= c.threshold {
+                    Tier::Premium
+                } else {
+                    Tier::Cheap
+                },
+                score,
+                reason: "length",
                 forced: false,
             });
         }
@@ -231,7 +236,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
         ("x-route-model", c.model(tier).id.clone()),
         ("x-route-reason", d.reason.into()),
         ("x-route-score", d.score.to_string()),
-        ("x-route-version", "baseline-v1".into()),
+        ("x-route-version", "rules-v1".into()),
         ("x-fallback", (tier != d.tier).to_string()),
         ("x-attempts", attempts.to_string()),
     ] {
