@@ -50,8 +50,13 @@ test("sign in, generate simulated traffic and inspect a hit", async ({
       timeout: 10000,
     });
     await expect(page.getByText("mock-pro").first()).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: /mock-mini hit/ }).click();
     await expect(page.locator("article")).toContainText("mock-mini");
+    await expect(
+      page.getByRole("heading", { name: "Routing decision" }),
+    ).toBeFocused();
+    await expect(page.locator("article")).toContainText("Cache hit");
     await expect(page.locator("article")).toContainText("$0.000000");
     await page.route(
       "**/api/recent",

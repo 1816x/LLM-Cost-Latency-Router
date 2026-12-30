@@ -128,7 +128,7 @@ h2 {
 }
 p,
 small,
-footer,
+.finding,
 dt {
   color: var(--sub);
 }
@@ -266,7 +266,7 @@ article {
 }
 article p,
 dl,
-footer {
+.finding {
   font-size: 14px;
 }
 dl {
@@ -277,14 +277,6 @@ dl div {
 }
 dd {
   font-weight: 550;
-}
-footer {
-  margin: 24px 0 36px;
-  max-width: 86ch;
-}
-footer strong {
-  color: #192d4b;
-  margin-right: 5px;
 }
 .empty {
   text-align: center;
@@ -432,5 +424,60 @@ form button svg {
   }
   .row {
     font-size: 11px;
+  }
+}
+
+main {
+  padding-bottom: 32px;
+}
+.finding {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 24px;
+  margin: 0 0 22px;
+  padding: 16px 22px;
+  background: #e5f2f1;
+  border-left: 4px solid #16796c;
+  border-radius: 4px 12px 12px 4px;
+  color: #124a44;
+}
+.finding p {
+  color: #285852;
+  max-width: 78ch;
+  margin-top: 2px;
+  font-size: 14px;
+}
+.finding b {
+  display: block;
+  font-size: 21px;
+}
+.finding div:last-child {
+  flex-shrink: 0;
+  text-align: right;
+}
+.finding small {
+  color: #26534f;
+}
+#decision {
+  scroll-margin-top: 18px;
+}
+@media (max-width: 760px) {
+  .finding {
+    display: block;
+    padding: 12px 14px;
+    margin-bottom: 16px;
+  }
+  .finding div:last-child {
+    margin-top: 6px;
+    text-align: left;
+  }
+  .finding b {
+    display: inline;
+    font-size: 15px;
+    margin-right: 10px;
+  }
+  .finding small {
+    display: inline-block;
   }
 }

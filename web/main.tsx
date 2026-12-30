@@ -215,8 +215,7 @@ function Dashboard({
           <div>
             <h1>Request overview</h1>
             <p>
-              Live gateway timings · Simulated models and prices · Latest 100
-              requests
+              Live timings · Simulated models and prices · Latest 100 requests
             </p>
           </div>
           <button onClick={samples} disabled={busy || !rows || !!error}>
@@ -224,6 +223,20 @@ function Dashboard({
             {busy ? "Sending…" : "Run sample traffic"}
           </button>
         </div>
+        <aside className="finding" aria-label="Recorded results">
+          <div>
+            <strong>No clear win over random routing</strong>
+            <p>
+              On 159 prompts, learned routing scored slightly higher at equal
+              simulated cost. An AI judge rated recorded answers. A loss is
+              still plausible.
+            </p>
+          </div>
+          <div>
+            <b>+1.74 percentage points</b>
+            <small>95% confidence interval from −1.39 to +4.75</small>
+          </div>
+        </aside>
         {error && (
           <section role="alert">
             {error} {rows && "Showing the last successful update."}{" "}
@@ -262,7 +275,18 @@ function Dashboard({
                         className="row"
                         key={r.id}
                         aria-pressed={current.id === r.id}
-                        onClick={() => select(r.id)}
+                        aria-controls="decision"
+                        onClick={() => {
+                          select(r.id);
+                          if (window.matchMedia("(max-width: 950px)").matches) {
+                            requestAnimationFrame(() => {
+                              const heading =
+                                document.getElementById("decision");
+                              heading?.focus({ preventScroll: true });
+                              heading?.scrollIntoView({ block: "start" });
+                            });
+                          }
+                        }}
                       >
                         <span>
                           {new Date(r.time).toLocaleTimeString("en-GB")}
@@ -284,12 +308,6 @@ function Dashboard({
               </div>
             </>
           ))}
-        <footer>
-          <strong>Does learning help?</strong> On recorded AI answers, the
-          learned router scored slightly above random at the same simulated
-          cost. The uncertainty interval includes a loss. Sample traffic only
-          tests gateway behavior.
-        </footer>
       </main>
     </>
   );
@@ -310,15 +328,15 @@ function Summary({ rows }: { rows: Row[] }) {
             Estimated cost
           </label>
           <strong>{dollars(sum((r) => r.cost))}</strong>
-          <small>{dollars(sum((r) => r.baseline))} all premium</small>
+          <small>{dollars(sum((r) => r.baseline))} if all premium</small>
         </section>
         <section>
           <label>
             <Clock3 />
-            Latency · p50
+            Median wait · p50
           </label>
           <strong>{pct(0.5)}</strong>
-          <small>p95 · {pct(0.95)}</small>
+          <small>95% within {pct(0.95)} · p95</small>
         </section>
         <section>
           <label>
@@ -359,23 +377,36 @@ function Detail({ row: r }: { row: Row }) {
     forced: "Client pinned this route.",
     uncertain: "Score within the uncertainty band. Used the safe model.",
     "classifier-unavailable": "Inference failed. Used the safe model.",
-    length: "Length score compared with the threshold.",
-    classifier: "Learned score compared with the threshold.",
   };
+  const compared = r.reason === "length" || r.reason === "classifier";
   return (
     <section className="detail">
-      <h2>Routing decision</h2>
+      <h2 id="decision" tabIndex={-1}>
+        Routing decision
+      </h2>
       <article>
         <b className={r.premium ? "purple" : "blue"}>{r.model}</b>
         <p>
-          {why[r.reason]}{" "}
+          {compared && (
+            <>
+              The {r.reason === "length" ? "length" : "routing"} score was{" "}
+              {r.score >= r.threshold ? "at or above" : "below"} the threshold,
+              so the router chose {r.initial}.{" "}
+            </>
+          )}
+          {!compared && why[r.reason]}{" "}
           {r.initial !== r.model && "Fell back from " + r.initial + "."}
         </p>
+        {r.cache === "hit" && (
+          <p className="good">
+            Cache hit. Reused the answer without calling a model.
+          </p>
+        )}
         <dl>
           {Object.entries({
             Request: r.id.slice(-10),
             Policy: r.policy,
-            Score:
+            "Routing score":
               r.reason === "forced" || r.reason === "classifier-unavailable"
                 ? "—"
                 : r.score.toFixed(4),
