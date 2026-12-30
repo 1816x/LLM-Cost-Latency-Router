@@ -122,9 +122,14 @@ async fn disconnect_cancels() {
     let mut b = body(false);
     b["model"] = json!("premium");
     assert_eq!(post(&u, "two", b.clone()).await.status(), 429);
+    tokio::time::sleep(Duration::from_millis(100)).await;
     drop(r);
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(post(&u, "two", b).await.status(), 200);
+    let history = recent(&u, "one").await.json::<Value>().await.unwrap();
+    assert_eq!(history[0]["status"], "cancelled");
+    assert!(history[0]["provider"].as_f64().unwrap() >= 390.);
+    assert_eq!(history[0]["output"], 1);
 }
 #[test]
 fn rejects_invalid_config() {

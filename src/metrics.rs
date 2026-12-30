@@ -84,7 +84,8 @@ pub struct Trace {
     app: Shared,
     tenant: String,
     start: Instant,
-    pub provider: Duration,
+    provider: Duration,
+    active_wait: Option<Instant>,
     pub status: &'static str,
     pub attempts: usize,
     pub tier: Tier,
@@ -109,6 +110,7 @@ impl Trace {
             tenant: tenant.into(),
             start,
             provider: Duration::ZERO,
+            active_wait: None,
             status: "cancelled",
             attempts: 0,
             tier: d.tier,
@@ -132,7 +134,9 @@ impl Trace {
         end: Instant,
     ) -> Result<&'static str, ()> {
         let started = Instant::now();
+        self.active_wait = Some(started);
         let result = super::token(m, i, attempt, end).await;
+        self.active_wait = None;
         self.provider += started.elapsed();
         if result.is_ok() {
             self.output += 1;
@@ -147,6 +151,10 @@ impl Drop for Trace {
     fn drop(&mut self) {
         let App { cfg: c, store, .. } = &*self.app;
         let d = &self.decision;
+        // Cancellation drops the provider future before part() resumes.
+        if let Some(started) = self.active_wait {
+            self.provider += started.elapsed();
+        }
         let elapsed = self.start.elapsed();
         let tokens = self.input + self.output;
         let price = cost(tokens, c.model(self.tier).usd_per_million);
