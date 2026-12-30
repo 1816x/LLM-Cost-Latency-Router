@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+./reproduce
+.venv/bin/python -m compileall -q offline
+.venv/bin/ruff format --check offline
+.venv/bin/ruff check offline
+.venv/bin/mypy offline
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked
+(cd web && npm run lint && npm run build && npm test)
