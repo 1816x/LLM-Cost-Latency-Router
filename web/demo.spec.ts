@@ -38,6 +38,10 @@ test("sign in, generate simulated traffic and inspect a hit", async ({
       )
       .toBe(200);
     await page.goto(url);
+    await page.getByLabel("Sign-in code").fill(randomUUID());
+    await page.getByRole("button", { name: "Open dashboard" }).click();
+    await expect(page.getByRole("alert")).toContainText("Invalid code");
+    await expect(page.getByLabel("Sign-in code")).toBeFocused();
     await page.getByLabel("Sign-in code").fill(code);
     await page.getByRole("button", { name: "Open dashboard" }).click();
     await expect(page.getByText("No requests yet")).toBeVisible();
@@ -49,7 +53,26 @@ test("sign in, generate simulated traffic and inspect a hit", async ({
     await page.getByRole("button", { name: /mock-mini hit/ }).click();
     await expect(page.locator("article")).toContainText("mock-mini");
     await expect(page.locator("article")).toContainText("$0.000000");
+    await page.route(
+      "**/api/recent",
+      (route) => route.fulfill({ status: 503 }),
+      { times: 1 },
+    );
+    await expect(page.getByRole("alert")).toContainText(
+      "last successful update",
+    );
+    await expect(page.locator("article")).toContainText("$0.000000");
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    // Hold the first POST so logout deterministically interrupts an active batch.
+    const pending = page.waitForEvent("requestfailed", (req) =>
+      req.url().endsWith("/completions"),
+    );
+    const first = page.waitForRequest("**/v1/chat/completions");
+    await page.route("**/v1/chat/completions", () => {});
+    await page.getByRole("button", { name: "Run sample traffic" }).click();
+    await first;
     await page.getByRole("button", { name: "Sign out" }).click();
+    await pending;
     await expect(page.getByLabel("Sign-in code")).toBeVisible();
   } finally {
     server.kill();

@@ -51,7 +51,17 @@ function Logo() {
 }
 function App() {
   const [key, login] = useState("");
-  if (key) return <Dashboard token={key} logout={() => login("")} />;
+  const [invalid, setInvalid] = useState(false);
+  if (key)
+    return (
+      <Dashboard
+        token={key}
+        logout={(expired = false) => {
+          login("");
+          setInvalid(expired);
+        }}
+      />
+    );
   return (
     <main className="login">
       <section>
@@ -69,8 +79,17 @@ function App() {
         >
           <label>
             Sign-in code
-            <input name="key" type="password" autoComplete="off" required />
+            <input
+              autoFocus={invalid}
+              name="key"
+              type="password"
+              autoComplete="off"
+              required
+            />
           </label>
+          {invalid && (
+            <p role="alert">Invalid code. Enter the current terminal code.</p>
+          )}
           <small>Use the code printed by the demo terminal.</small>
           <button>
             Open dashboard <ArrowRight size={17} />
@@ -80,13 +99,21 @@ function App() {
     </main>
   );
 }
-function Dashboard({ token, logout }: { token: string; logout: () => void }) {
+function Dashboard({
+  token,
+  logout,
+}: {
+  token: string;
+  logout: (expired?: boolean) => void;
+}) {
   const [rows, set] = useState<Row[] | null>(null);
   const [error, fail] = useState("");
   const [sampleError, warn] = useState("");
   const [busy, toggle] = useState(false);
   const [id, select] = useState("");
   const [retry, refresh] = useState(0);
+  const [batch] = useState(() => new AbortController());
+  useEffect(() => () => batch.abort(), [batch]);
   const authorization = "Bearer " + token;
   useEffect(() => {
     let active = true;
@@ -101,12 +128,14 @@ function Dashboard({ token, logout }: { token: string; logout: () => void }) {
             AbortSignal.timeout(5000),
           ]),
         });
-        if (!response.ok)
-          throw Error(
-            response.status === 401
-              ? "Invalid code. Sign out and try again."
-              : "Metrics unavailable.",
-          );
+        if (response.status === 401) {
+          if (active) {
+            active = false;
+            logout(true);
+          }
+          return;
+        }
+        if (!response.ok) throw Error("Metrics unavailable.");
         const data = await response.json();
         if (active) {
           set(data);
@@ -140,6 +169,7 @@ function Dashboard({ token, logout }: { token: string; logout: () => void }) {
       ]) {
         const response = await fetch("/v1/chat/completions", {
           method: "POST",
+          signal: AbortSignal.any([batch.signal, AbortSignal.timeout(15000)]),
           headers: { authorization, "Content-Type": "application/json" },
           body: JSON.stringify({
             model: "auto",
@@ -150,7 +180,8 @@ function Dashboard({ token, logout }: { token: string; logout: () => void }) {
         await response.json();
       }
     } catch {
-      warn("Sample request failed. Check the gateway and retry.");
+      if (!batch.signal.aborted)
+        warn("Sample request failed. Check the gateway and retry.");
     } finally {
       refresh((v) => v + 1);
       toggle(false);
@@ -167,7 +198,13 @@ function Dashboard({ token, logout }: { token: string; logout: () => void }) {
             <FlaskConical size={14} />
             Simulated
           </span>
-          <button className="ghost" onClick={logout}>
+          <button
+            className="ghost"
+            onClick={() => {
+              batch.abort();
+              logout();
+            }}
+          >
             <LogOut size={15} />
             Sign out
           </button>
@@ -189,7 +226,7 @@ function Dashboard({ token, logout }: { token: string; logout: () => void }) {
         </div>
         {error && (
           <section role="alert">
-            {error}{" "}
+            {error} {rows && "Showing the last successful update."}{" "}
             <button className="ghost" onClick={() => refresh((v) => v + 1)}>
               Retry
             </button>
@@ -197,8 +234,7 @@ function Dashboard({ token, logout }: { token: string; logout: () => void }) {
         )}
         {sampleError && <p role="alert">{sampleError}</p>}
         {!error && !rows && <p role="status">Loading requests…</p>}
-        {!error &&
-          rows &&
+        {rows &&
           (!current ? (
             <section className="empty">
               <Activity />
