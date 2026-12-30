@@ -215,3 +215,29 @@ async fn expiry_and_eviction() {
         "miss"
     );
 }
+async fn recent(u: &str, key: &str) -> Response {
+    Client::new()
+        .get(format!("{u}/api/recent"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn tenant_metrics_and_cost() {
+    let u = server(config()).await;
+    for _ in 0..2 {
+        assert_eq!(post(&u, "one", body(false)).await.status(), 200);
+    }
+    assert_eq!(recent(&u, "bad").await.status(), 401);
+    assert_eq!(
+        recent(&u, "two").await.json::<Value>().await.unwrap(),
+        json!([])
+    );
+    let events = recent(&u, "one").await.json::<Value>().await.unwrap();
+    assert!(!events.to_string().contains("hello"));
+    assert_eq!(events[0]["cost"], 0.);
+    assert_eq!(events[0]["saved"], 0.000005);
+    assert_eq!(events[1]["baseline"], 0.00005);
+    assert_eq!(events[1]["cost"], 0.000005);
+}

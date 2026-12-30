@@ -52,6 +52,13 @@ pub enum Fault {
 }
 
 impl Config {
+    pub fn version(&self) -> &'static str {
+        if self.classifier {
+            "logistic-v1"
+        } else {
+            "rules-v1"
+        }
+    }
     pub fn model(&self, t: Tier) -> &Model {
         match t {
             Tier::Cheap => &self.cheap,

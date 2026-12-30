@@ -1,5 +1,6 @@
 mod cache;
 mod config;
+mod metrics;
 mod policy;
 use axum::{
     Json, Router,
@@ -17,9 +18,9 @@ use tokio::{
     sync::Semaphore,
     time::{Instant, sleep, timeout_at},
 };
-use uuid::Uuid;
 
 struct App {
+    store: metrics::Store,
     cache: Arc<cache::Cache>,
     classifier: Option<policy::Classifier>,
     cfg: Config,
@@ -48,6 +49,9 @@ impl App {
     }
 }
 pub fn app(cfg: Config, keys: HashMap<String, String>) -> Router {
+    with_db(cfg, keys, ":memory:")
+}
+pub fn with_db(cfg: Config, keys: HashMap<String, String>, path: &str) -> Router {
     cfg.validate().expect("configuration");
     assert!(
         !keys.is_empty()
@@ -65,11 +69,14 @@ pub fn app(cfg: Config, keys: HashMap<String, String>) -> Router {
         None
     };
     Router::new()
+        .fallback_service(tower_http::services::ServeDir::new("web/dist"))
+        .route("/api/recent", get(metrics::recent))
         .route("/health", get(|| async { "ok" }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(65536))
         .with_state(Arc::new(App {
+            store: metrics::Store::open(path),
             cache: Arc::new(cache::Cache::new(cfg.cache_entries, cfg.cache_ttl_ms)),
             classifier,
             cfg,
@@ -102,6 +109,7 @@ struct Request {
     bypass_cache: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Decision {
     tier: Tier,
     reason: &'static str,
@@ -148,6 +156,7 @@ fn route(a: &App, r: &Request) -> Result<Decision, Error> {
 
 const TOKENS: [&str; 4] = ["Mock ", "response ", "from ", "gateway."];
 async fn next(
+    trace: &mut metrics::Trace,
     cached: Option<[&'static str; TOKENS.len()]>,
     m: &Model,
     i: usize,
@@ -155,9 +164,10 @@ async fn next(
     end: Instant,
 ) -> Result<&'static str, ()> {
     if let Some(parts) = cached {
+        trace.output += 1;
         Ok(parts[i])
     } else {
-        token(m, i, attempt, end).await
+        trace.part(m, i, attempt, end).await
     }
 }
 async fn token(m: &Model, i: usize, attempt: u8, end: Instant) -> Result<&'static str, ()> {
@@ -185,6 +195,7 @@ fn event(value: Value) -> Result<String, Infallible> {
     Ok(format!("data: {value}\n\n"))
 }
 async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Response, Error> {
+    let start = Instant::now();
     let tenant = a.tenant(req.headers())?;
     let permit = a
         .slots
@@ -222,8 +233,10 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
         (None, _) => "bypass",
         _ => "miss",
     };
+    let mut trace = metrics::Trace::new(&a, tenant, start, &r, d, cache_state);
     let result = 'choose: {
         if let Some(parts) = cached {
+            trace.output = 1;
             break 'choose Some((d.tier, c.model(d.tier).clone(), 0, parts[0]));
         }
         for tier in [d.tier, d.tier.other()] {
@@ -237,7 +250,9 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
                 }
                 attempts += 1;
                 last = tier;
-                if let Ok(first) = token(m, 0, attempt, end).await {
+                trace.tier = tier;
+                trace.attempts = attempts;
+                if let Ok(first) = trace.part(m, 0, attempt, end).await {
                     break 'choose Some((tier, m.clone(), attempt, first));
                 }
             }
@@ -252,14 +267,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
             ("x-route-reason", d.reason.into()),
             ("x-route-score", d.score.to_string()),
             ("x-route-threshold", c.threshold.to_string()),
-            (
-                "x-route-version",
-                if c.classifier {
-                    "logistic-v1".into()
-                } else {
-                    "rules-v1".into()
-                },
-            ),
+            ("x-route-version", c.version().into()),
             ("x-fallback", (tier != d.tier).to_string()),
             ("x-attempts", attempts.to_string()),
         ] {
@@ -268,6 +276,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
         response
     };
     let Some((tier, m, attempt, first)) = result else {
+        trace.status = "error";
         return Ok(decorate(
             error(StatusCode::BAD_GATEWAY, "Upstream failed before output").into_response(),
             last,
@@ -278,20 +287,32 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
     } else {
         None
     };
-    let id = format!("chatcmpl-{}", Uuid::new_v4());
+    let id = trace.id.clone();
     let created = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let response = if r.stream {
         let stream = async_stream::stream! {
-        let _hold=permit;
-        let chunk=|delta:Value,finish:Option<&str>|json!({"id":id,"created":created,"object":"chat.completion.chunk","model":m.id,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
-        yield event(chunk(json!({"role":"assistant","content":first}),None));
-        for i in 1..TOKENS.len(){
-        match next(cached,&m,i,attempt,end).await{
-        Ok(s)=>yield event(chunk(json!({"content":s}),None)),
-        Err(())=>{yield event(json!({"error":{"message":"Upstream interrupted","type":"stream_error"}}));return}
-        }}
-        cache.insert(write_key,TOKENS);yield event(chunk(json!({}),Some("stop")));
-        yield Ok("data: [DONE]\n\n".to_owned());
+            let _hold = permit;
+            let chunk = |delta: Value, finish: Option<&str>| json!({
+                "id": id, "created": created, "object": "chat.completion.chunk", "model": m.id,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+            });
+            yield event(chunk(json!({"role":"assistant","content":first}), None));
+            for i in 1..TOKENS.len() {
+                match next(&mut trace, cached, &m, i, attempt, end).await {
+                    Ok(s) => yield event(chunk(json!({"content":s}), None)),
+                    Err(()) => {
+                        trace.status = "error";
+                        drop(trace);
+                        yield event(json!({"error":{"message":"Upstream interrupted","type":"stream_error"}}));
+                        return
+                    }
+                }
+            }
+            trace.status = "ok";
+            cache.insert(write_key, TOKENS);
+            drop(trace);
+            yield event(chunk(json!({}), Some("stop")));
+            yield Ok("data: [DONE]\n\n".to_owned());
         };
         Response::builder()
             .header("content-type", "text/event-stream")
@@ -301,9 +322,10 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
     } else {
         let mut content = first.to_owned();
         for i in 1..TOKENS.len() {
-            match next(cached, &m, i, attempt, end).await {
+            match next(&mut trace, cached, &m, i, attempt, end).await {
                 Ok(part) => content.push_str(part),
                 Err(()) => {
+                    trace.status = "error";
                     return Ok(decorate(
                         error(StatusCode::BAD_GATEWAY, "Upstream interrupted").into_response(),
                         tier,
@@ -311,6 +333,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
                 }
             }
         }
+        trace.status = "ok";
         cache.insert(write_key, TOKENS);
         let input: usize = r
             .messages
