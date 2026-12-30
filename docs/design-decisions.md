@@ -19,3 +19,5 @@ Store metadata only. A bounded channel feeds a single SQLite thread in WAL mode,
 The public shell fetches private rows with a bearer token held in React state. The demo prints a fresh local code to the operator. Keep terminal output private. Reload clears browser access. Restarting rotates demo credentials but keeps the same local demo tenant's history. For multi-user use, configure independent keys and stable labels in the server environment. No cross-origin browser access is required.
 
 The optional paid adapter is outside this demo. There are no outbound provider requests. The experiment uses simulated fixed costs per call to avoid confounding selection with output length. The dashboard's per-token illustration answers a different question. Neither estimates actual bills.
+
+The server waits up to three seconds for the metadata thread to finish after HTTP shutdown. A process kill, a longer SQLite write lock or a full queue can still lose metadata. The health endpoint checks HTTP liveness only. The dashboard keeps the last reading during transient errors and labels it stale.

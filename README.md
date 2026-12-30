@@ -1,8 +1,8 @@
 # When does learned routing beat random routing at the same cost, and when doesn't it?
 
-**No clear win.** A small classifier chose which questions deserved a more expensive AI model. It gained **1.74 percentage points** over random assignment at the same simulated cost. The **95% confidence interval ran from −1.39 to +4.75 points**, so a loss is plausible. [Held-out results](docs/results.md)
+**No clear win.** The router tries to spend a limited AI budget where the pricier model helps most. A classifier learned which questions to send there. It gained **1.74 percentage points** over random assignment at the same simulated cost. The **95% confidence interval ran from −1.39 to +4.75 points**, so a loss is plausible. [Held-out results](docs/results.md)
 
-On [159 previously unseen prompts](docs/results.md), both strategies spent exactly 73 premium calls. Random means the average over all assignments with that mix. The learned strategy did worse on the small technical and writing subsets and at a [lower threshold](docs/results.md). Those comparisons are exploratory.
+On [159 held-out prompts](docs/results.md), both strategies spent exactly 73 premium calls. Random means the average over all assignments with that mix. The learned strategy trailed random on small technical and writing subsets and at [threshold 0.4](docs/results.md). These exploratory comparisons use rough keyword categories. The interval covers sampling uncertainty with the fitted model fixed. It omits variation from retraining, judge bias and changing prices.
 
 - **Recorded real-model data.** [AlpacaEval](docs/data.md) supplies automated judgments of GPT-4o mini and GPT-4o answers against a shared reference. Quality is mean judge score. The judge may favor style and length. This is not a correctness test.
 - **Simulated cost.** The [offline replay](offline/evaluate.py) assigns a fixed price per call and disables caching. It compares a length rule, the classifier, random routing, each tier alone and an oracle that sees the outcomes. The classifier [beat the rule on validation](models/validation.json).
@@ -16,7 +16,7 @@ From the repository root on Linux with current stable Rust, a C compiler, Node.j
 ./demo
 ```
 
-The first build downloads dependencies and can take several minutes. No provider key is needed. Open the printed loopback URL, enter the temporary sign-in code from the same terminal and click **Run sample traffic**. Select a row marked **hit** to see a reused answer and zero provider attempts. Compare it with a **miss**. Stop with Ctrl+C. [Demo test](web/demo.spec.ts) · [Cache and isolation tests](tests/api.rs)
+The first build downloads dependencies and can take several minutes. No provider key is needed. Open the address beginning with `http://127.0.0.1` printed in the terminal, enter the temporary sign-in code from the same terminal and click **Run sample traffic**. Select a **hit**. The gateway reused an answer, so the detail panel shows zero attempts and zero estimated cost. A **miss** required a model call. The panel omits answer text. The cost card compares with sending everything to premium, while the study compares with random routing. Stop with Ctrl+C. [Demo test](web/demo.spec.ts) · [Cache and isolation tests](tests/api.rs)
 
 ## Reproduce the result
 
