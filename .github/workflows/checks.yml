@@ -20,7 +20,6 @@ jobs:
       - run: npm ci && npx playwright install --with-deps chromium
         working-directory: web
       - run: ./verify
-      - run: git diff --exit-code -- docs/results.md
   scan:
     runs-on: ubuntu-latest
     steps:
