@@ -1,0 +1,241 @@
+mod config;
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, FromRequest, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+pub use config::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, sleep, timeout_at},
+};
+use uuid::Uuid;
+
+struct App {
+    cfg: Config,
+    keys: HashMap<String, String>,
+    slots: Arc<Semaphore>,
+}
+type Shared = Arc<App>;
+type Error = (StatusCode, Json<Value>);
+fn error(code: StatusCode, msg: &str) -> Error {
+    (
+        code,
+        Json(json!({"error":{"message":msg,"type":code.canonical_reason()}})),
+    )
+}
+fn bad(msg: &str) -> Error {
+    error(StatusCode::BAD_REQUEST, msg)
+}
+impl App {
+    fn tenant(&self, h: &HeaderMap) -> Result<&str, Error> {
+        h.get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|k| self.keys.get(k))
+            .map(String::as_str)
+            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "Invalid bearer key"))
+    }
+}
+pub fn app(cfg: Config, keys: HashMap<String, String>) -> Router {
+    cfg.validate().expect("configuration");
+    assert!(
+        !keys.is_empty()
+            && keys
+                .iter()
+                .all(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()),
+        "missing key or tenant"
+    );
+    let slots = Arc::new(Semaphore::new(cfg.concurrency));
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .layer(DefaultBodyLimit::max(65536))
+        .with_state(Arc::new(App { cfg, keys, slots }))
+}
+async fn models(State(a): State<Shared>, h: HeaderMap) -> Result<Json<Value>, Error> {
+    a.tenant(&h)?;
+    Ok(Json(
+        json!({"object":"list","data":([&a.cfg.cheap.id,&a.cfg.premium.id]).map(|id|json!({"object":"model","id":id,"owned_by":"mock","created":0}))}),
+    ))
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    role: String,
+    content: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    model: String,
+    messages: Vec<Message>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    temperature: f64,
+}
+
+struct Decision {
+    tier: Tier,
+    reason: &'static str,
+    score: f64,
+    forced: bool,
+}
+fn route(c: &Config, r: &Request) -> Result<Decision, Error> {
+    let tier = match r.model.as_str() {
+        "auto" => {
+            return Ok(Decision {
+                tier: c.safe,
+                score: 0.,
+                reason: "default",
+                forced: false,
+            });
+        }
+        "cheap" => Tier::Cheap,
+        "premium" => Tier::Premium,
+        id if id == c.cheap.id => Tier::Cheap,
+        id if id == c.premium.id => Tier::Premium,
+        _ => return Err(bad("Unknown model or tier")),
+    };
+    Ok(Decision {
+        tier,
+        reason: "forced",
+        score: 0.,
+        forced: true,
+    })
+}
+
+const TOKENS: [&str; 4] = ["Mock ", "response ", "from ", "gateway."];
+async fn token(m: &Model, i: usize, attempt: u8, end: Instant) -> Result<&'static str, ()> {
+    timeout_at(
+        end.min(Instant::now() + Duration::from_millis(m.timeout_ms)),
+        async {
+            if m.fault == Fault::Timeout {
+                std::future::pending::<()>().await
+            }
+            sleep(Duration::from_millis(m.latency_ms)).await;
+            if m.fault == Fault::Fail
+                || (attempt == 0 && m.fault == Fault::FailOnce)
+                || (i == 1 && m.fault == Fault::MidStream)
+            {
+                Err(())
+            } else {
+                Ok(TOKENS[i])
+            }
+        },
+    )
+    .await
+    .unwrap_or(Err(()))
+}
+fn event(value: Value) -> Result<String, Infallible> {
+    Ok(format!("data: {value}\n\n"))
+}
+async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Response, Error> {
+    let _tenant = a.tenant(req.headers())?;
+    let permit = a
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "Busy"))?;
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        Json::<Request>::from_request(req, &a),
+    )
+    .await
+    .map_err(|_| error(StatusCode::REQUEST_TIMEOUT, "Body timeout"))?;
+    let Json(r) = body.map_err(|e| error(e.status(), &e.body_text()))?;
+    if !(0.0..=2.).contains(&r.temperature)
+        || r.messages.is_empty()
+        || r.messages.iter().any(|m| {
+            !matches!(m.role.as_str(), "user" | "assistant" | "system")
+                || m.content.trim().is_empty()
+        })
+    {
+        return Err(bad(
+            "Expected nonempty text messages with user, assistant or system roles and temperature in [0,2]",
+        ));
+    }
+    let c = &a.cfg;
+    let d = route(c, &r)?;
+    let end = Instant::now() + Duration::from_millis(c.deadline_ms);
+    let mut attempts = 0;
+    let result = 'choose: {
+        for tier in [d.tier, d.tier.other()] {
+            if tier != d.tier && d.forced {
+                break;
+            }
+            let m = c.model(tier);
+            for attempt in 0..=c.retries {
+                if Instant::now() >= end {
+                    break;
+                }
+                attempts += 1;
+                if let Ok(first) = token(m, 0, attempt, end).await {
+                    break 'choose Some((tier, m.clone(), attempt, first));
+                }
+            }
+        }
+        None
+    };
+    let Some((tier, m, attempt, first)) = result else {
+        return Err(error(
+            StatusCode::BAD_GATEWAY,
+            "Upstream failed before output",
+        ));
+    };
+    let id = format!("chatcmpl-{}", Uuid::new_v4());
+    let created = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let mut response = if r.stream {
+        let stream = async_stream::stream! {
+        let _hold=permit;
+        let chunk=|delta:Value,finish:Option<&str>|json!({"id":id,"created":created,"object":"chat.completion.chunk","model":m.id,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        yield event(chunk(json!({"role":"assistant","content":first}),None));
+        for i in 1..TOKENS.len(){
+        match token(&m,i,attempt,end).await{
+        Ok(s)=>yield event(chunk(json!({"content":s}),None)),
+        Err(())=>{yield event(json!({"error":{"message":"Upstream interrupted","type":"stream_error"}}));return}
+        }}
+        yield event(chunk(json!({}),Some("stop")));
+        yield Ok("data: [DONE]\n\n".to_owned());
+        };
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-store")
+            .body(Body::from_stream(stream))
+            .unwrap()
+    } else {
+        let mut content = first.to_owned();
+        for i in 1..TOKENS.len() {
+            content.push_str(
+                token(&m, i, attempt, end)
+                    .await
+                    .map_err(|_| error(StatusCode::BAD_GATEWAY, "Upstream interrupted"))?,
+            )
+        }
+        let input: usize = r
+            .messages
+            .iter()
+            .map(|m| m.content.split_whitespace().count())
+            .sum();
+        Json(json!({"id":id,"created":created,"object":"chat.completion","model":m.id,"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":input,"completion_tokens":TOKENS.len(),"total_tokens":input+TOKENS.len()}})).into_response()
+    };
+    for (name, value) in [
+        ("x-route-model", c.model(tier).id.clone()),
+        ("x-route-reason", d.reason.into()),
+        ("x-route-score", d.score.to_string()),
+        ("x-route-version", "baseline-v1".into()),
+        ("x-fallback", (tier != d.tier).to_string()),
+        ("x-attempts", attempts.to_string()),
+    ] {
+        response.headers_mut().insert(name, value.parse().unwrap());
+    }
+    Ok(response)
+}

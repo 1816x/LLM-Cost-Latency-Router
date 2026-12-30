@@ -1,0 +1,132 @@
+use reqwest::{Client, Response};
+use router::{Config, Fault, Tier};
+use serde_json::{Value, json};
+use std::time::Duration;
+fn config() -> Config {
+    let mut c: Config = serde_json::from_str(include_str!("../config.json")).unwrap();
+    c.cheap.latency_ms = 2;
+    c.premium.latency_ms = 2;
+    c.safe = Tier::Cheap;
+    c
+}
+async fn server(c: Config) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let app = router::app(
+        c,
+        [("one".into(), "a".into()), ("two".into(), "b".into())].into(),
+    );
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}
+fn body(stream: bool) -> Value {
+    json!({"model":"auto","messages":[{"role":"user","content":"hello"}],"stream":stream})
+}
+async fn post(url: &str, key: &str, b: Value) -> Response {
+    Client::new()
+        .post(format!("{url}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&b)
+        .send()
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn contract() {
+    let u = server(config()).await;
+    assert_eq!(post(&u, "bad", body(false)).await.status(), 401);
+    let mut b = body(false);
+    b["tenant"] = json!("b");
+    assert!(
+        post(&u, "one", b)
+            .await
+            .text()
+            .await
+            .unwrap()
+            .contains("unknown field")
+    );
+    let r = post(&u, "one", body(false))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(r["usage"]["total_tokens"], 5);
+    assert_eq!(
+        Client::new()
+            .get(format!("{u}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        Client::new()
+            .get(format!("{u}/v1/models"))
+            .bearer_auth("one")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+#[tokio::test]
+async fn timeout_before_first_token() {
+    let mut c = config();
+    c.cheap.timeout_ms = 8;
+    c.cheap.fault = Fault::Timeout;
+    let u = server(c).await;
+    let r = post(&u, "one", body(true)).await;
+    assert_eq!(r.headers()["x-attempts"], "3");
+    assert_eq!(r.headers()["x-fallback"], "true");
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("mock-pro") && !text.contains("mock-mini") && text.ends_with("[DONE]\n\n")
+    );
+    let mut b = body(false);
+    b["model"] = json!("mock-mini");
+    assert_eq!(post(&u, "one", b).await.status(), 502);
+}
+#[tokio::test]
+async fn mid_stream() {
+    let mut c = config();
+    c.cheap.fault = Fault::MidStream;
+    let text = post(&server(c).await, "one", body(true))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        text.contains("mock-mini")
+            && text.contains("stream_error")
+            && !text.contains("mock-pro")
+            && !text.contains("DONE")
+    );
+}
+#[tokio::test]
+async fn disconnect_cancels() {
+    let mut c = config();
+    c.concurrency = 1;
+    c.cheap.latency_ms = 300;
+    let u = server(c).await;
+    let mut r = post(&u, "one", body(true)).await;
+    assert!(r.chunk().await.unwrap().is_some());
+    let mut b = body(false);
+    b["model"] = json!("premium");
+    assert_eq!(post(&u, "two", b.clone()).await.status(), 429);
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(post(&u, "two", b).await.status(), 200);
+}
+#[test]
+fn rejects_invalid_config() {
+    let mut c = config();
+    c.retries = 12;
+    assert!(c.validate().is_err());
+}
