@@ -247,3 +247,36 @@ async fn tenant_metrics_and_cost() {
     assert_eq!(events[1]["baseline"], 0.00005);
     assert_eq!(events[1]["cost"], 0.000005);
 }
+
+#[tokio::test]
+async fn drain_persists_the_last_event() {
+    let db = std::env::temp_dir().join(format!("{}.db", uuid::Uuid::new_v4()));
+    let (app, done) = router::with_db(
+        config(),
+        [("one".into(), "a".into())].into(),
+        db.to_str().unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let u = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, signal) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async { signal.await.unwrap() })
+            .await
+            .unwrap()
+    });
+    let r = post(&u, "one", body(true)).await;
+    stop.send(()).unwrap();
+    assert!(r.text().await.unwrap().contains("[DONE]"));
+    service.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), done)
+        .await
+        .unwrap()
+        .unwrap();
+    let count: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("select count(*) from events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    std::fs::remove_file(db).unwrap();
+}

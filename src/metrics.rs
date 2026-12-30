@@ -18,12 +18,13 @@ enum Job {
 }
 pub struct Store(SyncSender<Job>);
 impl Store {
-    pub fn open(path: &str) -> Self {
+    pub fn open(path: &str) -> (Self, oneshot::Receiver<()>) {
         let mut db = Connection::open(path).expect("open metrics");
         db.execute_batch("PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, payload TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS recent ON events(tenant,id);").expect("initialize metrics");
         let (tx, rx) = sync_channel(1024);
+        let (done, drained) = oneshot::channel();
         std::thread::spawn(move || {
             for job in rx {
                 match job {
@@ -37,8 +38,10 @@ impl Store {
                     }
                 }
             }
+            drop(db);
+            let _ = done.send(());
         });
-        Self(tx)
+        (Self(tx), drained)
     }
 }
 fn save(db: &mut Connection, tenant: &str, v: Value) -> rusqlite::Result<()> {

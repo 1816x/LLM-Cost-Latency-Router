@@ -49,7 +49,7 @@ impl App {
     }
 }
 pub fn app(cfg: Config, keys: HashMap<String, String>) -> Router {
-    with_db(cfg, keys, ":memory:")
+    with_db(cfg, keys, ":memory:").0
 }
 fn select_policy(cfg: &mut Config, accepted: bool) {
     if cfg.classifier && !accepted {
@@ -66,7 +66,11 @@ fn rejected_candidate_uses_validation_rules() {
     assert_eq!(c.threshold, 0.5);
 }
 
-pub fn with_db(mut cfg: Config, keys: HashMap<String, String>, path: &str) -> Router {
+pub fn with_db(
+    mut cfg: Config,
+    keys: HashMap<String, String>,
+    path: &str,
+) -> (Router, tokio::sync::oneshot::Receiver<()>) {
     cfg.validate().expect("configuration");
     assert!(
         !keys.is_empty()
@@ -84,7 +88,8 @@ pub fn with_db(mut cfg: Config, keys: HashMap<String, String>, path: &str) -> Ro
     } else {
         None
     };
-    Router::new()
+    let (store, drained) = metrics::Store::open(path);
+    let router = Router::new()
         .fallback_service(tower_http::services::ServeDir::new("web/dist"))
         .route("/api/recent", get(metrics::recent))
         .route("/health", get(|| async { "ok" }))
@@ -92,13 +97,14 @@ pub fn with_db(mut cfg: Config, keys: HashMap<String, String>, path: &str) -> Ro
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(65536))
         .with_state(Arc::new(App {
-            store: metrics::Store::open(path),
+            store,
             cache: Arc::new(cache::Cache::new(cfg.cache_entries, cfg.cache_ttl_ms)),
             classifier,
             cfg,
             keys,
             slots,
-        }))
+        }));
+    (router, drained)
 }
 async fn models(State(a): State<Shared>, h: HeaderMap) -> Result<Json<Value>, Error> {
     a.tenant(&h)?;
