@@ -1,0 +1,10 @@
+{
+  "train": 475,
+  "validation": 171,
+  "test": 159,
+  "premium": 77,
+  "rules": 0.5691538921432748,
+  "classifier": 0.5856915419766082,
+  "accepted": true,
+  "threshold": 0.6563196750993584
+}

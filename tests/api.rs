@@ -7,6 +7,8 @@ fn config() -> Config {
     c.cheap.latency_ms = 2;
     c.premium.latency_ms = 2;
     c.safe = Tier::Cheap;
+    c.classifier = false;
+    c.threshold = 0.5;
     c
 }
 async fn server(c: Config) -> String {
@@ -138,4 +140,27 @@ async fn length_rule() {
     let r = post(&u, "one", b).await;
     assert_eq!(r.headers()["x-route-model"], "mock-pro");
     assert_eq!(r.headers()["x-route-score"], "0.5");
+}
+#[tokio::test]
+async fn deployed_classifier() {
+    let cfg: Config = serde_json::from_str(include_str!("../config.json")).unwrap();
+    let u = server(cfg).await;
+    let cases: Vec<(String, f64)> =
+        serde_json::from_str(include_str!("../models/parity.json")).unwrap();
+    for (prompt, p) in cases {
+        let mut b = body(false);
+        b["messages"][0]["content"] = json!(prompt);
+        let r = post(&u, "one", b).await;
+        assert_eq!(r.headers()["x-route-version"], "logistic-v1");
+        assert!(
+            (r.headers()["x-route-score"]
+                .to_str()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+                - p)
+                .abs()
+                < 1e-6
+        );
+    }
 }

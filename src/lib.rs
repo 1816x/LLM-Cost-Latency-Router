@@ -1,4 +1,5 @@
 mod config;
+mod policy;
 use axum::{
     Json, Router,
     body::Body,
@@ -18,6 +19,7 @@ use tokio::{
 use uuid::Uuid;
 
 struct App {
+    classifier: Option<policy::Classifier>,
     cfg: Config,
     keys: HashMap<String, String>,
     slots: Arc<Semaphore>,
@@ -53,12 +55,24 @@ pub fn app(cfg: Config, keys: HashMap<String, String>) -> Router {
         "missing key or tenant"
     );
     let slots = Arc::new(Semaphore::new(cfg.concurrency));
+    let validation: Value =
+        serde_json::from_str(include_str!("../models/validation.json")).unwrap();
+    let classifier = if cfg.classifier && validation["accepted"] == true {
+        policy::Classifier::load(include_bytes!("../models/candidate.onnx"))
+    } else {
+        None
+    };
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(65536))
-        .with_state(Arc::new(App { cfg, keys, slots }))
+        .with_state(Arc::new(App {
+            classifier,
+            cfg,
+            keys,
+            slots,
+        }))
 }
 async fn models(State(a): State<Shared>, h: HeaderMap) -> Result<Json<Value>, Error> {
     a.tenant(&h)?;
@@ -89,9 +103,18 @@ struct Decision {
     score: f64,
     forced: bool,
 }
-fn route(c: &Config, r: &Request) -> Result<Decision, Error> {
+fn route(a: &App, r: &Request) -> Result<Decision, Error> {
+    let c = &a.cfg;
     let tier = match r.model.as_str() {
         "auto" => {
+            if c.classifier {
+                return Ok(policy::decide(
+                    c,
+                    a.classifier
+                        .as_ref()
+                        .and_then(|m| m.predict(&r.messages.last().unwrap().content)),
+                ));
+            }
             let score = (r.messages.last().unwrap().content.len() as f64 / 240.).min(1.);
             return Ok(Decision {
                 tier: if score >= c.threshold {
@@ -169,9 +192,10 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
         ));
     }
     let c = &a.cfg;
-    let d = route(c, &r)?;
+    let d = route(&a, &r)?;
     let end = Instant::now() + Duration::from_millis(c.deadline_ms);
     let mut attempts = 0;
+    let mut last = d.tier;
     let result = 'choose: {
         for tier in [d.tier, d.tier.other()] {
             if tier != d.tier && d.forced {
@@ -183,6 +207,7 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
                     break;
                 }
                 attempts += 1;
+                last = tier;
                 if let Ok(first) = token(m, 0, attempt, end).await {
                     break 'choose Some((tier, m.clone(), attempt, first));
                 }
@@ -190,15 +215,37 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
         }
         None
     };
+    let decorate = |mut response: Response, tier: Tier| {
+        for (name, value) in [
+            ("x-route-initial", c.model(d.tier).id.clone()),
+            ("x-route-model", c.model(tier).id.clone()),
+            ("x-route-reason", d.reason.into()),
+            ("x-route-score", d.score.to_string()),
+            ("x-route-threshold", c.threshold.to_string()),
+            (
+                "x-route-version",
+                if c.classifier {
+                    "logistic-v1".into()
+                } else {
+                    "rules-v1".into()
+                },
+            ),
+            ("x-fallback", (tier != d.tier).to_string()),
+            ("x-attempts", attempts.to_string()),
+        ] {
+            response.headers_mut().insert(name, value.parse().unwrap());
+        }
+        response
+    };
     let Some((tier, m, attempt, first)) = result else {
-        return Err(error(
-            StatusCode::BAD_GATEWAY,
-            "Upstream failed before output",
+        return Ok(decorate(
+            error(StatusCode::BAD_GATEWAY, "Upstream failed before output").into_response(),
+            last,
         ));
     };
     let id = format!("chatcmpl-{}", Uuid::new_v4());
     let created = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
-    let mut response = if r.stream {
+    let response = if r.stream {
         let stream = async_stream::stream! {
         let _hold=permit;
         let chunk=|delta:Value,finish:Option<&str>|json!({"id":id,"created":created,"object":"chat.completion.chunk","model":m.id,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
@@ -219,11 +266,15 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
     } else {
         let mut content = first.to_owned();
         for i in 1..TOKENS.len() {
-            content.push_str(
-                token(&m, i, attempt, end)
-                    .await
-                    .map_err(|_| error(StatusCode::BAD_GATEWAY, "Upstream interrupted"))?,
-            )
+            match token(&m, i, attempt, end).await {
+                Ok(part) => content.push_str(part),
+                Err(()) => {
+                    return Ok(decorate(
+                        error(StatusCode::BAD_GATEWAY, "Upstream interrupted").into_response(),
+                        tier,
+                    ));
+                }
+            }
         }
         let input: usize = r
             .messages
@@ -232,15 +283,5 @@ async fn chat(State(a): State<Shared>, req: axum::extract::Request) -> Result<Re
             .sum();
         Json(json!({"id":id,"created":created,"object":"chat.completion","model":m.id,"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":input,"completion_tokens":TOKENS.len(),"total_tokens":input+TOKENS.len()}})).into_response()
     };
-    for (name, value) in [
-        ("x-route-model", c.model(tier).id.clone()),
-        ("x-route-reason", d.reason.into()),
-        ("x-route-score", d.score.to_string()),
-        ("x-route-version", "rules-v1".into()),
-        ("x-fallback", (tier != d.tier).to_string()),
-        ("x-attempts", attempts.to_string()),
-    ] {
-        response.headers_mut().insert(name, value.parse().unwrap());
-    }
-    Ok(response)
+    Ok(decorate(response, tier))
 }

@@ -1,0 +1,17 @@
+ast-serialize==0.13.1
+cloudpickle==3.1.3
+joblib==1.6.0
+librt==0.17.0
+ml-dtypes==0.7.0
+mypy==2.5.0
+mypy-extensions==1.2.0
+narwhals==2.31.0
+numpy==2.6.0
+onnx==1.24.0
+pathspec==1.1.1
+protobuf==7.37.1
+ruff==0.17.8
+scikit-learn==1.10.0
+scipy==1.18.1
+threadpoolctl==3.8.0
+typing-extensions==4.16.0
