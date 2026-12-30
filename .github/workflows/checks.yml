@@ -34,8 +34,10 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit@0.23.0,gitleaks@8.30.1
-      - run: gitleaks git --redact .
+          tool: cargo-audit@0.23.0
+      - run: ./ci/scan-history "$HISTORY_HEAD"
+        env:
+          HISTORY_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
       - run: cargo audit
       - run: npm --prefix web audit
       - run: uvx pip-audit -r offline/requirements.txt --no-deps --disable-pip
