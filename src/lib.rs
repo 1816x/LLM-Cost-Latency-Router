@@ -51,7 +51,22 @@ impl App {
 pub fn app(cfg: Config, keys: HashMap<String, String>) -> Router {
     with_db(cfg, keys, ":memory:")
 }
-pub fn with_db(cfg: Config, keys: HashMap<String, String>, path: &str) -> Router {
+fn select_policy(cfg: &mut Config, accepted: bool) {
+    if cfg.classifier && !accepted {
+        cfg.classifier = false;
+        cfg.threshold = 0.5;
+    }
+}
+
+#[test]
+fn rejected_candidate_uses_validation_rules() {
+    let mut c: Config = serde_json::from_str(include_str!("../config.json")).unwrap();
+    select_policy(&mut c, false);
+    assert_eq!(c.version(), "rules-v1");
+    assert_eq!(c.threshold, 0.5);
+}
+
+pub fn with_db(mut cfg: Config, keys: HashMap<String, String>, path: &str) -> Router {
     cfg.validate().expect("configuration");
     assert!(
         !keys.is_empty()
@@ -63,7 +78,8 @@ pub fn with_db(cfg: Config, keys: HashMap<String, String>, path: &str) -> Router
     let slots = Arc::new(Semaphore::new(cfg.concurrency));
     let validation: Value =
         serde_json::from_str(include_str!("../models/validation.json")).unwrap();
-    let classifier = if cfg.classifier && validation["accepted"] == true {
+    select_policy(&mut cfg, validation["accepted"] == true);
+    let classifier = if cfg.classifier {
         policy::Classifier::load(include_bytes!("../models/candidate.onnx"))
     } else {
         None
