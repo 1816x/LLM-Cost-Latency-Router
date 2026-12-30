@@ -30,7 +30,23 @@ def estimates(y: np.ndarray, pick: np.ndarray, weights: np.ndarray) -> np.ndarra
     return np.array([1 + 9 * share, quality, random, quality - random])
 
 
+def oracle_estimates(
+    y: np.ndarray, pick: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Give each draw exactly its classifier budget, splitting repeated rows."""
+    gain = y[:, 1] - y[:, 0]
+    order = np.argsort(-gain)
+    ranked = weights[:, order]
+    budget = weights @ pick
+    remaining = budget[:, None] - (np.cumsum(ranked, axis=1) - ranked)
+    selected = np.clip(remaining, 0, ranked)
+    quality = weights @ y[:, 0] + selected @ gain[order]
+    random = weights @ y[:, 0] + budget * (weights @ gain)
+    return np.array([1 + 9 * budget, quality, random, quality - random])
+
+
 def summary(vals: np.ndarray) -> str:
+    vals = np.where(np.abs(vals) < 1e-14, 0.0, vals)
     lo, hi = np.quantile(vals[1:], [0.025, 0.975])
     return f"{vals[0]:.4f} [{lo:.4f}, {hi:.4f}]"
 
@@ -48,7 +64,10 @@ def replay(y: np.ndarray, g: np.ndarray, policies: dict) -> list[str]:
     ]
     for label, pick in policies.items():
         k = int(sum(pick))
-        row = estimates(y, pick, weights)
+        if label == "oracle at classifier mix":
+            row = oracle_estimates(y, pick, weights)
+        else:
+            row = estimates(y, pick, weights)
         lines.append(f"{label} | {k} | " + " | ".join(map(summary, row)))
     return lines
 
@@ -68,17 +87,18 @@ def main() -> None:
     for th in [0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
         policies[f"classifier {th:.1f}"] = scores >= th - MARGIN
     gain = y[:, 1] - y[:, 0]
-    oracle = np.zeros(len(t))
-    oracle[np.argsort(-gain)[: sum(policies["classifier"])]] = 1
     policies.update(
-        {"oracle at classifier mix": oracle, "oracle unconstrained": gain > 0}
+        {
+            "oracle at classifier mix": policies["classifier"],
+            "oracle unconstrained": gain > 0,
+        }
     )
     lines = [
         "# Held-out replay",
         "",
         "Recorded real-model data from [AlpacaEval](data.md). Quality is mean judge score. Simulated costs are mean units per call (1 mini, 10 pro). No cache. Each random column is the exact expectation over assignments with the same number of pro calls in that row and subset. Differences are policy minus random.",
         "",
-        "Intervals are percentile 95% intervals from 2,000 paired cluster bootstrap samples, recomputing the mix each time. They condition on the fitted policy and exclude judge and training uncertainty. Category slices use the first matching task keyword in offline/evaluate.py. They and the threshold sweep are exploratory without multiplicity adjustment. The primary classifier row uses the frozen validation threshold and premium uncertainty band.",
+        "Intervals are percentile 95% intervals from 2,000 paired cluster bootstrap samples, recomputing the mix each time. The matched oracle assigns the best gains up to the classifier budget separately within each draw. Intervals condition on the fitted policy and exclude judge and training uncertainty. Category slices use the first matching task keyword in offline/evaluate.py. They and the threshold sweep are exploratory without multiplicity adjustment. The primary classifier row uses the frozen validation threshold and premium uncertainty band.",
         "",
         f"## All {len(t)} prompts in {len(set(g))} groups",
         "",
