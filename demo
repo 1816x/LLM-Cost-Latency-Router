@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")"
+(cd web && npm ci && npm run build)
+cargo build --locked
+code=$(node -p 'crypto.randomUUID()')
+export ROUTER_KEYS="{\"$code\":\"demo\"}"
+export BIND=${BIND:-127.0.0.1:3000}
+printf '\nOpen http://%s\nLocal sign-in code (keep private)  %s\n' "$BIND" "$code"
+exec "${CARGO_TARGET_DIR:-target}/debug/router"

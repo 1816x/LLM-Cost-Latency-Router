@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+uv venv --allow-existing --python 3.12
+uv pip sync offline/requirements.txt
+.venv/bin/python -m compileall -q offline
+.venv/bin/ruff format --check offline
+.venv/bin/ruff check offline
+.venv/bin/mypy offline
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+# First test and build exactly what the demo will embed, before regenerating files.
+cargo build --locked
+.venv/bin/python -m unittest discover offline
+./reproduce
+git diff --exit-code -- models/candidate.onnx docs/results.md
+(cd web && npm run lint && npm run build && npm test)
